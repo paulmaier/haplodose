@@ -2,15 +2,18 @@
 
 Run it from the repo root, after train.py:
 
-    python -m haplodose.evaluate --model results/cnn --out results/eval
+    python -m haplodose.evaluate --networks results/cnn results/gru --out results/eval
 
-The three models answer the same question, whether the fetus got the
-mother's observed haplotype 1 at the target: step 4b (no flips allowed), the
-step 4e HMM, and the network.
+Every model answers the same question, whether the fetus got the mother's
+observed haplotype 1 at the target: step 4b (no flips allowed), the step 4e
+HMM, and each trained network.
 
-Everything that needed tuning was tuned on validation people: the network's
+Everything that needed tuning was tuned on validation people: the networks'
 weights, the HMM's switch rate, and one temperature per model. The test
-cases come from test people, are simulated once, and are scored once.
+cases come from test people and are simulated from --seed. The first run
+(seed 8) compared three models. The recurrent network was added after those
+results had been seen, so the four-model comparison uses new test cases
+(seed 9, now the default).
 """
 import argparse
 import csv
@@ -23,13 +26,18 @@ import torch
 from haplodose.features import F_SCALE, make_features
 from haplodose.likelihood import (estimate_f, estimate_switch_rate, father_match, haplotype_prob,
                                   haplotype_prob_hmm, sens_at_spec, two_copy_prob)
-from haplodose.model import HaploCNN
+from haplodose.model import NETWORK_NAMES, build_network
 from haplodose.simulate import (STAND_IN, allele_at, simulate_cases, simulate_cases_dz,
                                 simulate_mixture)
 from haplodose.train import log_loss, pick_device, predict
 
-MODELS = ("Step 4b", "HMM", "Network")                   # the order used in every table and figure
-COLORS = {"Step 4b": "#257de0", "HMM": "#f47230", "Network": "#00b894"}
+CLASSICAL = ("Step 4b", "HMM")                           # the two models that are formulas; networks follow them
+# One color per model, whichever models are shown. Step 4b, the baseline, is dark gray. The three hues
+# stay apart from each other and from the gray in pairs, also with red-green color blindness (checked),
+# which no fourth hue of the palette did. Networks are dashed as well, and each model has its own marker.
+COLORS = {"Step 4b": "#4d4d4d", "HMM": "#f47230", "Convolutional network": "#00b894", "Recurrent network": "#257de0"}
+DASH = {"Convolutional network": (0, (5, 2)), "Recurrent network": (0, (5, 2))}
+MARKER = {"Step 4b": "o", "HMM": "s", "Convolutional network": "^", "Recurrent network": "D"}
 F_VALUES = (0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10)
 SWITCH_RATES = (0.0, 0.003)
 
@@ -148,29 +156,32 @@ def interval(values, level=0.95):
 
 # The three models on one set of cases
 
-def load_model(folder, device):
-    """The trained network and its settings, from the folder train.py wrote."""
+def load_network(folder, device):
+    """A trained network from the folder train.py wrote: its name for
+    tables and figures, the network itself, and its settings."""
     config = json.loads((Path(folder) / "config.json").read_text())
-    model = HaploCNN(config["n_channels"], config["width"], dilations=tuple(config["dilations"]),
-                     readout=config["readout"], target=config["target"])
+    model = build_network(config)
     model.load_state_dict(torch.load(Path(folder) / "model.pt", map_location="cpu"))
-    return model.to(device), config
+    return NETWORK_NAMES[config.get("network", "cnn")], model.to(device), config
 
 
-def model_probs(sim, q, positions, target, model, config, device, switch_rate):
+def model_probs(sim, q, positions, target, networks, device, switch_rate):
     """Each model's probability that the fetus got observed haplotype 1.
 
+    networks: a list of (name, network, settings) from load_network.
     switch_rate is the HMM's, estimated beforehand on validation cases.
-    Returns {model name: (n_cases,) probabilities} and f_hat.
+    Returns {model name: (n_cases,) probabilities}, step 4b and the HMM
+    first, and f_hat.
     """
     reads = (sim["alt"], sim["depth"], sim["mat_gt"], sim["obs_h1"])
-    f_hat = estimate_f(sim["alt"], sim["depth"], sim["mat_gt"], q)      # step 4a, shared by all three
-    x = make_features(sim, q, positions, target, tuple(config["depth_scale"]))
-    data = {"x": torch.from_numpy(x), "fhat": torch.from_numpy((F_SCALE * f_hat).astype(np.float32)),
-            "y": torch.zeros(len(f_hat))}
+    f_hat = estimate_f(sim["alt"], sim["depth"], sim["mat_gt"], q)      # step 4a, shared by every model
     probs = {"Step 4b": haplotype_prob(*reads, q, f_hat),
-             "HMM": haplotype_prob_hmm(*reads, q, f_hat, positions, target, switch_rate)[0],
-             "Network": predict(model, data, device).astype(float)}
+             "HMM": haplotype_prob_hmm(*reads, q, f_hat, positions, target, switch_rate)[0]}
+    for name, model, config in networks:
+        x = make_features(sim, q, positions, target, tuple(config["depth_scale"]))   # each network's own scaling
+        data = {"x": torch.from_numpy(x), "fhat": torch.from_numpy((F_SCALE * f_hat).astype(np.float32)),
+                "y": torch.zeros(len(f_hat))}
+        probs[name] = predict(model, data, device).astype(float)
     return probs, f_hat
 
 
@@ -221,11 +232,11 @@ def plot_reliability(probs, y, switch_rate, path, min_cases=25):
         rows = switch_rate == rate
         ax.plot([0, 1], [0, 1], color=quiet, linewidth=1, linestyle=(0, (4, 3)), zorder=1,
                 label="Calibrated (the diagonal)")
-        for name in MODELS:
+        for name in probs:
             predicted, observed, count = reliability(probs[name][rows], y[rows])
             keep = count >= min_cases                                   # too few cases to place a point
-            ax.plot(predicted[keep], observed[keep], color=COLORS[name], linewidth=2, marker="o",
-                    markersize=7, markeredgecolor="white", markeredgewidth=1.5, label=name)
+            ax.plot(predicted[keep], observed[keep], color=COLORS[name], linewidth=2, linestyle=DASH.get(name, "-"),
+                    marker=MARKER[name], markersize=7, markeredgecolor="white", markeredgewidth=1.5, label=name)
         ax.set_title(f"Switch rate {rate:g}", loc="left", color=ink, fontsize=10)
         ax.set_xlabel("Predicted probability of haplotype 1", color=quiet)
         ax.set_xlim(-0.02, 1.02), ax.set_ylim(-0.02, 1.02)
@@ -253,14 +264,15 @@ def plot_calls(probs, y, switch_rate, path, threshold=0.99):
     floor = 1.0
     for ax, rate in zip(axes[0], rates):
         rows = switch_rate == rate
-        for name in MODELS:
+        for name in probs:
             p = probs[name][rows]
             called, accuracy = calls_curve(p, y[rows])
             show = called >= 0.05                                       # the first few cases are all noise
-            ax.plot(called[show], accuracy[show], color=COLORS[name], linewidth=2, label=name)
+            ax.plot(called[show], accuracy[show], color=COLORS[name], linewidth=2, linestyle=DASH.get(name, "-"),
+                    label=name)
             s = summarize(p, y[rows], threshold)
             if s["call_rate"] >= 0.05:
-                ax.plot([s["call_rate"]], [s["accuracy_called"]], "o", color=COLORS[name], markersize=8,
+                ax.plot([s["call_rate"]], [s["accuracy_called"]], MARKER[name], color=COLORS[name], markersize=8,
                         markeredgecolor="white", markeredgewidth=2, zorder=3)
             floor = min(floor, accuracy[show].min())
         ax.axhline(threshold, color=quiet, linewidth=1, linestyle=(0, (4, 3)), zorder=1)
@@ -272,7 +284,7 @@ def plot_calls(probs, y, switch_rate, path, threshold=0.99):
     axes[0][0].set_ylabel("Accuracy among calls", color=quiet)
     axes[0][0].annotate("0.99 promised", (0.02, threshold), xytext=(0, -4), textcoords="offset points",
                         va="top", color=quiet, fontsize=9)
-    fig.suptitle("Accuracy among calls at every call rate. Dots: each model's own 0.99 threshold",
+    fig.suptitle("Accuracy among calls at every call rate. Markers: each model's own 0.99 threshold",
                  x=0.065, ha="left", color=ink, fontsize=12)
     _legend(fig, axes[0][0])
     fig.tight_layout(rect=(0, 0, 1, 0.9))
@@ -290,14 +302,15 @@ def write_csv(path, rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare step 4b, the HMM, and the network on test people.")
+    parser = argparse.ArgumentParser(description="Compare step 4b, the HMM, and the trained networks on test people.")
     parser.add_argument("--prefix", default="data/hbb", help="files written by data.py")
-    parser.add_argument("--model", default="results/cnn", help="folder written by train.py")
+    parser.add_argument("--networks", nargs="+", default=["results/cnn", "results/gru"],
+                        help="folders written by train.py, one per trained network")
     parser.add_argument("--out", default="results/eval")
     parser.add_argument("--cases", type=int, default=1000, help="test cases per fetal fraction and switch rate")
     parser.add_argument("--dz-cases", type=int, default=20_000, help="cases per setting for the two-copy test")
     parser.add_argument("--boot", type=int, default=1000, help="bootstrap resamples of mothers")
-    parser.add_argument("--seed", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=9, help="test cases; 8 was used for the first, three-model run")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -312,25 +325,26 @@ def main():
     tr = sets["train"]
     train_rows = np.r_[2 * tr, 2 * tr + 1]
     q = haps[train_rows].mean(axis=0)                        # ALT frequency from training people only
-    model, config = load_model(args.model, device)
+    networks = [load_network(folder, device) for folder in args.networks]
+    models = CLASSICAL + tuple(name for name, _, _ in networks)      # the order used in every table and figure
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
     # 1. Tuning, on validation people only: the HMM's switch rate and one temperature per model
-    val = simulate_mixture(haps, sets["val"], 5000, np.random.default_rng(config["seed"] + 1000),
+    val = simulate_mixture(haps, sets["val"], 5000, np.random.default_rng(networks[0][2]["seed"] + 1000),
                            positions=positions, target=target)       # the cases train.py validated on
     f_val = estimate_f(val["alt"], val["depth"], val["mat_gt"], q)
     hmm_rate = estimate_switch_rate(val["alt"], val["depth"], val["mat_gt"], val["obs_h1"], q, f_val,
                                     positions, target)
-    val_probs, _ = model_probs(val, q, positions, target, model, config, device, hmm_rate)
-    temperature = {name: fit_temperature(val_probs[name], val["y"]) for name in MODELS}
+    val_probs, _ = model_probs(val, q, positions, target, networks, device, hmm_rate)
+    temperature = {name: fit_temperature(val_probs[name], val["y"]) for name in models}
     print(f"tuned on validation cases: HMM switch rate {hmm_rate}; temperatures "
-          + ", ".join(f"{name} {temperature[name]:.2f}" for name in MODELS))
+          + ", ".join(f"{name} {temperature[name]:.2f}" for name in models))
 
     # 2. Test people: 1,000 cases at each fetal fraction and switch rate
     test = simulate_test(haps, sets["test"], rng, positions, target, args.cases)
-    probs, _ = model_probs(test, q, positions, target, model, config, device, hmm_rate)
-    scaled = {name: apply_temperature(probs[name], temperature[name]) for name in MODELS}
+    probs, _ = model_probs(test, q, positions, target, networks, device, hmm_rate)
+    scaled = {name: apply_temperature(probs[name], temperature[name]) for name in models}
     y, rate_of, f_of = test["y"], test["switch_rate"], test["f_set"]
     weights = mother_weights(test["mom"], args.boot, rng)
     print(f"{len(y):,} test cases from {len(np.unique(test['mom']))} mothers")
@@ -339,7 +353,7 @@ def main():
     for rate in SWITCH_RATES:
         rows = rate_of == rate
         target_rate = summarize(probs["Step 4b"][rows], y[rows])["call_rate"]      # step 4b's own call rate
-        for name in MODELS:
+        for name in models:
             p, p_scaled = probs[name][rows], scaled[name][rows]
             s = summarize(p, y[rows])
             order = _sure_first(p)
@@ -364,7 +378,7 @@ def main():
         for f in F_VALUES:
             cell = rows & (f_of == f)
             cell_rate = summarize(probs["Step 4b"][cell], y[cell])["call_rate"]
-            for name in MODELS:
+            for name in models:
                 s = summarize(probs[name][cell], y[cell])
                 by_f.append({"switch_rate": rate, "f": f, "model": name, **s, "matched_call_rate": cell_rate,
                              "accuracy_matched": accuracy_at_call_rate(probs[name][cell], y[cell], cell_rate),
@@ -379,10 +393,10 @@ def main():
         for rate in SWITCH_RATES:
             sim = simulate_cases_dz(haps, dz, sets["test"], args.dz_cases, rng, positions=positions, target=target,
                                     dz_depth=dz_depth, dz_conc=dz_conc, switch_rate=rate)
-            p_dz, f_hat = model_probs(sim, q, positions, target, model, config, device, hmm_rate)
+            p_dz, f_hat = model_probs(sim, q, positions, target, networks, device, hmm_rate)
             affected = sim["copies"] == 2
             pf1, pf2 = father_match(sim, f_hat, haps[train_rows], dz[train_rows], near, prior)
-            for name in MODELS:
+            for name in models:
                 ph1 = apply_temperature(p_dz[name], temperature[name])
                 found = {f"{allele}_{how}": sens_at_spec(two_copy_prob(sim, f_hat, ph1, a, b, same_allele=same,
                                                                          dz_conc=dz_conc), affected)
@@ -400,25 +414,25 @@ def main():
     plot_reliability(probs, y, rate_of, out / "reliability.png")       # as each model comes, before any temperature
     plot_calls(probs, y, rate_of, out / "calls.png")
     (out / "summary.json").write_text(json.dumps(
-        {"hmm_switch_rate": hmm_rate, "temperature": temperature, "seed": args.seed,
+        {"models": list(models), "hmm_switch_rate": hmm_rate, "temperature": temperature, "seed": args.seed,
          "test_cases": int(len(y)), "test_mothers": int(len(np.unique(test["mom"])))}, indent=2))
 
     print("\n(T) = after temperature scaling. calls = share with probability above 0.99 or below 0.01; wrong = how many of those are wrong")
-    print("model      switch  accuracy  loss   loss(T)  ECE    ECE(T)  calls  wrong  calls(T)  wrong(T)  at 4b's call rate (95% CI)")
+    print(f"{'model':<21}  switch  accuracy  loss   loss(T)  ECE    ECE(T)  calls  wrong  calls(T)  wrong(T)  at 4b's call rate (95% CI)")
     for r in overall:
-        print(f"{r['model']:<9}  {r['switch_rate']:<6g}  {r['accuracy']:.3f}     {r['loss']:.3f}  {r['loss_scaled']:.3f}    "
+        print(f"{r['model']:<21}  {r['switch_rate']:<6g}  {r['accuracy']:.3f}     {r['loss']:.3f}  {r['loss_scaled']:.3f}    "
               f"{r['ece']:.3f}  {r['ece_scaled']:.3f}   {r['call_rate']:.2f}   {r['wrong_confident']:>4}   "
               f"{r['call_rate_scaled']:.2f}      {r['wrong_confident_scaled']:>4}      "
               f"{r['accuracy_matched']:.4f} ({r['accuracy_matched_low']:.4f} to {r['accuracy_matched_high']:.4f})")
     print("\nloss above the HMM's after temperature scaling (95% CI, mothers resampled):")
     for r in overall:
         if r["model"] != "HMM":
-            print(f"  {r['model']:<9} switch {r['switch_rate']:<6g} {r['loss_scaled_minus_hmm']:+.4f} "
+            print(f"  {r['model']:<21} switch {r['switch_rate']:<6g} {r['loss_scaled_minus_hmm']:+.4f} "
                   f"({r['loss_gap_low']:+.4f} to {r['loss_gap_high']:+.4f})")
     print("\ntwo-copy fetuses found at 98% specificity, with each model's temperature-scaled haplotype probability")
     print("(same allele: dosage, matching; different alleles: dosage, matching):")
     for r in two_copy:
-        print(f"  reads {r['dz_depth']:>4}  switch {r['switch_rate']:<6g} {r['model']:<9} "
+        print(f"  reads {r['dz_depth']:>4}  switch {r['switch_rate']:<6g} {r['model']:<21} "
               f"{r['same_dosage']:.3f} {r['same_matching']:.3f}   {r['different_dosage']:.3f} {r['different_matching']:.3f}"
               f"   (haplotype accuracy {r['haplotype_accuracy']:.3f}; {r['two_copy_cases']} two-copy cases)")
     print(f"\nsaved overall.csv, by_fetal_fraction.csv, two_copy.csv, reliability.png, calls.png, and summary.json in {out}/")

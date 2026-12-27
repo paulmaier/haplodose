@@ -1,8 +1,9 @@
 """Train the network on simulated pregnancies (step 7).
 
-Run it from the repo root:
+Run it from the repo root, once for each network:
 
-    python -m haplodose.train --out results/cnn
+    python -m haplodose.train --network cnn --out results/cnn
+    python -m haplodose.train --network gru --out results/gru
 
 Every epoch trains on newly simulated pregnancies from the training people,
 so the network never sees the same case twice. It does keep seeing the same
@@ -31,7 +32,7 @@ from torch import nn
 
 from haplodose.features import F_SCALE, depth_scale, make_features
 from haplodose.likelihood import call_cases, call_cases_hmm, estimate_f
-from haplodose.model import HaploCNN, n_parameters, receptive_field
+from haplodose.model import NETWORK_NAMES, build_network, n_parameters, receptive_field
 from haplodose.simulate import simulate_mixture
 
 
@@ -221,8 +222,12 @@ def main():
     parser.add_argument("--patience", type=int, default=8, help="epochs without a new best before stopping")
     parser.add_argument("--cases", type=int, default=20_000, help="new training cases per epoch")
     parser.add_argument("--val-cases", type=int, default=5_000)
-    parser.add_argument("--lr", type=float, default=3e-4,
-                        help="learning rate (at 1e-3 the validation loss jumped around from epoch to epoch)")
+    parser.add_argument("--network", default="cnn", choices=("cnn", "gru"),
+                        help="cnn: convolutions, then an average over the SNPs. gru: recurrent, read at the target SNP")
+    parser.add_argument("--lr", type=float, default=None,
+                        help="learning rate. Left out: 3e-4 for cnn (at 1e-3 its validation loss jumped around "
+                             "from epoch to epoch) and 1e-3 for gru")
+    parser.add_argument("--hidden", type=int, default=48, help="gru: size of each pass's running summary")
     parser.add_argument("--width", type=int, default=32, help="filters per layer")
     parser.add_argument("--dilations", default="1,2,4", help="spacing of each layer's taps")
     parser.add_argument("--readout", default="mean", choices=("mean", "target"))
@@ -253,10 +258,17 @@ def main():
     scale = depth_scale(first)                               # scaling from training cases only
     val_sim = simulate(sets["val"], args.val_cases, val_rng)
     val = prepare(val_sim, q, positions, target, scale)
-    model = HaploCNN(n_channels=val["x"].shape[1], width=args.width, dilations=dilations,
-                     readout=args.readout, target=target)
-    print(f"{n_parameters(model):,} weights; each output sees {receptive_field(9, dilations)} SNPs; "
-          f"readout {args.readout}; device {device}")
+    lr = args.lr if args.lr is not None else {"cnn": 3e-4, "gru": 1e-3}[args.network]
+    config = {"network": args.network, "n_channels": int(val["x"].shape[1]), "target": int(target),
+              "depth_scale": list(scale), "seed": args.seed, "cases_per_epoch": args.cases, "lr": lr}
+    if args.network == "cnn":
+        config.update(width=args.width, dilations=list(dilations), readout=args.readout)
+        shape = f"each output sees {receptive_field(9, dilations)} SNPs; readout {args.readout}"
+    else:
+        config.update(hidden=args.hidden)
+        shape = "reads the SNPs from both ends; readout at the target SNP"
+    model = build_network(config)
+    print(f"{NETWORK_NAMES[args.network]}: {n_parameters(model):,} weights; {shape}; device {device}")
 
     if args.check == "overfit":
         loss = overfit_one_batch(model, prepare(first, q, positions, target, scale), device)
@@ -272,7 +284,7 @@ def main():
             data["y"] = data["y"][torch.randperm(len(data["y"]))]
         return data
 
-    history = fit(model, next_train, val, device, args.epochs, args.patience, args.lr)
+    history = fit(model, next_train, val, device, args.epochs, args.patience, lr)
 
     # The same validation cases through step 4b and the step 4e HMM, on the network's loss scale
     y = val_sim["y"]
@@ -290,12 +302,9 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), out / "model.pt")
-    config = {"n_channels": int(val["x"].shape[1]), "width": args.width, "dilations": list(dilations),
-              "readout": args.readout, "target": int(target), "depth_scale": list(scale),
-              "seed": args.seed, "cases_per_epoch": args.cases,
-              "validation": {name: {"loss": log_loss(prob, y),
-                                    "accuracy": float(np.mean((prob > 0.5) == (y == 1)))}
-                             for name, prob in scores.items()}}
+    config["validation"] = {name: {"loss": log_loss(prob, y),
+                                   "accuracy": float(np.mean((prob > 0.5) == (y == 1)))}
+                            for name, prob in scores.items()}
     (out / "config.json").write_text(json.dumps(config, indent=2))
     with open(out / "history.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(history[0]))

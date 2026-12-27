@@ -124,3 +124,48 @@ def test_disease_cases_with_switch_errors_still_count_copies_right():
     a = simulate_cases_dz(haps, dz, np.arange(120), 20, np.random.default_rng(8), **kwargs)
     b = simulate_cases_dz(haps, dz, np.arange(120), 20, np.random.default_rng(8), switch_rate=0.0, **kwargs)
     assert all(np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_every_model_is_scored_on_the_same_cases(tmp_path):
+    """Two saved networks, one of each kind, plus the two formula models."""
+    import json
+
+    import torch
+
+    from haplodose.evaluate import load_network, model_probs
+    from haplodose.features import depth_scale
+    from haplodose.model import build_network
+    from haplodose.simulate import simulate_cases
+
+    haps = made_up_haps()
+    positions, target = np.arange(80) * 10_000, 40
+    sim = simulate_cases(haps, np.arange(120), 30, np.random.default_rng(1), positions=positions, target=target)
+    scale = list(depth_scale(sim))
+    settings = {"cnn": {"n_channels": 6, "width": 8, "dilations": [1, 2], "readout": "mean"},
+                "gru": {"network": "gru", "n_channels": 6, "hidden": 8}}
+    networks = []
+    for kind, config in settings.items():
+        config.update(target=target, depth_scale=scale, seed=1)
+        folder = tmp_path / kind
+        folder.mkdir()
+        torch.manual_seed(0)
+        torch.save(build_network(config).state_dict(), folder / "model.pt")
+        (folder / "config.json").write_text(json.dumps(config))
+        networks.append(load_network(folder, torch.device("cpu")))
+    assert [name for name, _, _ in networks] == ["Convolutional network", "Recurrent network"]
+    probs, f_hat = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002)
+    assert list(probs) == ["Step 4b", "HMM", "Convolutional network", "Recurrent network"]
+    assert all(p.shape == (30,) and np.all((p >= 0) & (p <= 1)) for p in probs.values())
+    assert f_hat.shape == (30,)
+
+
+def test_figures_are_drawn_for_four_models(tmp_path):
+    from haplodose.evaluate import plot_calls, plot_reliability
+    rng = np.random.default_rng(2)
+    y = rng.integers(0, 2, 2000)
+    rate = np.repeat([0.0, 0.003], 1000)
+    names = ("Step 4b", "HMM", "Convolutional network", "Recurrent network")
+    probs = {name: np.clip(0.5 + (y - 0.5) * rng.uniform(0.2, 1.0, 2000) + rng.normal(0, 0.2, 2000), 0, 1) for name in names}
+    plot_reliability(probs, y, rate, tmp_path / "reliability.png")
+    plot_calls(probs, y, rate, tmp_path / "calls.png")
+    assert (tmp_path / "reliability.png").stat().st_size > 10_000 and (tmp_path / "calls.png").stat().st_size > 10_000
