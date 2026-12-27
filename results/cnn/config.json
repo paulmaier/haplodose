@@ -1,0 +1,31 @@
+{
+  "n_channels": 6,
+  "width": 32,
+  "dilations": [
+    1,
+    2,
+    4
+  ],
+  "readout": "mean",
+  "target": 136,
+  "depth_scale": [
+    4.102693726246155,
+    0.1285128910928938
+  ],
+  "seed": 1,
+  "cases_per_epoch": 20000,
+  "validation": {
+    "network": {
+      "loss": 0.212478246409817,
+      "accuracy": 0.9142
+    },
+    "step 4b": {
+      "loss": 0.24675461415149447,
+      "accuracy": 0.9164
+    },
+    "HMM (switch rate 0.002)": {
+      "loss": 0.19985718661827545,
+      "accuracy": 0.9182
+    }
+  }
+}
