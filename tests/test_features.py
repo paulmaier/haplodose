@@ -25,13 +25,13 @@ def test_shape_and_type():
 def test_channels_on_a_hand_built_case():
     q = np.array([0.3, 0.3, 0.3, 0.3])
     x = make_features(tiny_case(), q, POSITIONS, TARGET, scale=(4.0, 2.0))[0]
-    het, hap1_share, lacking, log_depth, hap1_freq, dist = x
+    het, hap1_lean, lacking, log_depth, hap1_freq, dist = x
     assert het.tolist() == [1, 1, 0, 0]
-    # SNP 0: haplotype 1 has ALT, 30 of 50 reads are ALT: 0.6 - 0.5
-    # SNP 1: haplotype 1 has REF, 30 of 40 reads are REF: 0.75 - 0.5
-    assert np.allclose(hap1_share, [0.10, 0.25, 0, 0])
-    # SNP 2: she is hom REF, so the allele she lacks is ALT: 3 of 100. SNP 3 has no reads.
-    assert np.allclose(lacking, [0, 0, 0.03, 0])
+    # SNP 0: haplotype 1 has ALT, 30 of 50 reads are ALT: 5 above 25, and the SD is sqrt(50)/2
+    # SNP 1: haplotype 1 has REF, 30 of 40 reads are REF: 10 above 20, and the SD is sqrt(40)/2
+    assert np.allclose(hap1_lean, [5 / (np.sqrt(50) / 2), 10 / (np.sqrt(40) / 2), 0, 0])
+    # SNP 2: she is hom REF, so the allele she lacks is ALT: 3 of 100, times 10. SNP 3 has no reads.
+    assert np.allclose(lacking, [0, 0, 0.3, 0])
     assert np.allclose(log_depth, (np.log1p([50, 40, 100, 0]) - 4.0) / 2.0)
     # the frequency of the haplotype 1 allele: q where it is ALT, 1 - q where it is REF
     assert np.allclose(hap1_freq, [0.3, 0.7, 0.7, 0.3])
@@ -42,7 +42,7 @@ def test_hom_alt_mother_counts_ref_reads_as_the_allele_she_lacks():
     sim = {"mat_gt": np.array([[2]], np.int8), "obs_h1": np.array([[1]], np.int8),
            "depth": np.array([[100]], np.int32), "alt": np.array([[96]], np.int32)}
     x = make_features(sim, np.array([0.5]), np.array([0]), 0, scale=(0.0, 1.0))
-    assert np.isclose(x[0, 2, 0], 0.04)
+    assert np.isclose(x[0, 2, 0], 0.4)                # 4 of 100 reads, times 10
 
 
 def test_scale_comes_from_the_cases_it_is_given():
@@ -60,12 +60,13 @@ def test_scale_comes_from_the_cases_it_is_given():
     assert np.isfinite(x_train).all() and np.isfinite(x_deep).all()
 
 
-def test_hap1_share_leans_the_way_the_label_says():
+def test_reads_lean_the_way_the_label_says():
     rng = np.random.default_rng(1)
     haps = (rng.random((400, 120)) < 0.5).astype(np.int8)
     positions = np.arange(120) * 8_000
     sim = simulate_cases(haps, np.arange(200), 1500, rng, positions=positions, target=60,
                          f_range=(0.10, 0.10), crossover_per_mb=0.0)
     x = make_features(sim, haps.mean(axis=0), positions, 60, depth_scale(sim))
-    mean_share = x[:, 1].sum(axis=1) / x[:, 0].sum(axis=1)      # average over her het SNPs
-    assert mean_share[sim["y"] == 1].mean() > mean_share[sim["y"] == 0].mean() + 0.02
+    mean_lean = x[:, 1].sum(axis=1) / x[:, 0].sum(axis=1)       # average over her het SNPs
+    assert mean_lean[sim["y"] == 1].mean() > mean_lean[sim["y"] == 0].mean() + 0.3
+    assert 0.8 < x[:, 1][x[:, 0] == 1].std() < 1.5              # in SDs, so its spread is near 1

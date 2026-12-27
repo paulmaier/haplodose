@@ -34,7 +34,7 @@ def simulate_reads(f, mat_gt, fet_gt, rng, depth=60, err=0.002, conc=300):
 
 
 def one_case(mh, fh, pos_mb, target, rng, switch_rate=0.0, crossover_per_mb=0.01,
-             return_pat=False):
+             return_pat=False, anchor=False):
     """Inheritance, observed phase, and label for one pregnancy.
 
     mh, fh: (2, S) arrays of 0/1, the mother's and father's haplotypes.
@@ -42,6 +42,14 @@ def one_case(mh, fh, pos_mb, target, rng, switch_rate=0.0, crossover_per_mb=0.01
     Returns mat_gt, fet_gt, obs_h1, y. fet_gt is used only to make reads.
     With return_pat=True it also returns pat: which of his two haplotypes,
     0 or 1, the father passed (1 or 2 in the R version).
+
+    anchor: where the observed haplotype 1 is known to be right. By default
+    that is the first SNP, and switch errors pile up from there, so at the
+    target it may follow either of her true haplotypes. With anchor=True it
+    is the target: observed haplotype 1 follows mh[0] there, and switch
+    errors pile up in both directions away from it. That is the case when
+    the lab has phased a disease allele at the target with its neighbors.
+    (Not in the R version.)
     """
     S = mh.shape[1]
     snps = np.arange(S)
@@ -52,7 +60,10 @@ def one_case(mh, fh, pos_mb, target, rng, switch_rate=0.0, crossover_per_mb=0.01
     fet_gt = mh[src, snps] + fh[pat]                                   # true fetal genotype
     het = mh[0] != mh[1]
     sw = het & (rng.random(S) < switch_rate)                           # switch errors at her het sites
-    follows = np.cumsum(sw) % 2                                        # true haplotype observed h1 follows
+    flips = np.cumsum(sw)                                              # switch errors so far, left to right
+    if anchor:
+        flips = flips - flips[target]                                  # count them from the target instead
+    follows = flips % 2                                                # true haplotype observed h1 follows
     obs_h1 = mh[follows, snps]
     y = int(src[target] == follows[target])
     out = (mh[0] + mh[1], fet_gt, obs_h1, y)
@@ -74,12 +85,14 @@ def simulate_cases(haps, people, n_cases, rng, *, positions, target,
       alt     (n_cases, S)  ALT reads per SNP
       f       (n_cases,)    fetal fraction
       y       (n_cases,)    1 if the fetus inherited observed haplotype 1 at the target
+      mom, dad  (n_cases,)  person index of each parent (for resampling by mother)
     """
     S = haps.shape[1]
     pos_mb = np.asarray(positions) / 1e6
     out = {"mat_gt": np.zeros((n_cases, S), np.int8), "obs_h1": np.zeros((n_cases, S), np.int8),
            "depth": np.zeros((n_cases, S), np.int32), "alt": np.zeros((n_cases, S), np.int32),
-           "f": np.zeros(n_cases), "y": np.zeros(n_cases, np.int8)}
+           "f": np.zeros(n_cases), "y": np.zeros(n_cases, np.int8),
+           "mom": np.zeros(n_cases, np.int64), "dad": np.zeros(n_cases, np.int64)}
     for i in range(n_cases):
         mom, dad = rng.choice(people, size=2, replace=False)           # 1. parents
         mh, fh = haps[[2 * mom, 2 * mom + 1]], haps[[2 * dad, 2 * dad + 1]]
@@ -90,12 +103,13 @@ def simulate_cases(haps, people, n_cases, rng, *, positions, target,
         out["mat_gt"][i], out["obs_h1"][i] = mat_gt, obs_h1            # 5. store row i
         out["depth"][i], out["alt"][i] = d, alt
         out["f"][i], out["y"][i] = f, y
+        out["mom"][i], out["dad"][i] = mom, dad
     return out
 
 
 def simulate_cases_dz(haps, dz, people, n_cases, rng, *, positions, target,
                       f_range=(0.02, 0.10), depth=60, err=0.002, conc=300,
-                      dz_depth=None, dz_conc=None, crossover_per_mb=0.01):
+                      dz_depth=None, dz_conc=None, crossover_per_mb=0.01, switch_rate=0.0):
     """Simulate n_cases pregnancies in which the mother carries a disease allele.
 
     haps: (2N, S) panel haplotypes. dz: (2N,) 0/1 for the same haplotypes in
@@ -105,9 +119,12 @@ def simulate_cases_dz(haps, dz, people, n_cases, rng, *, positions, target,
     simulate_cases.)
 
     The mother is a person with exactly one copy, and the father is anyone
-    else in the set. Her phase is taken as known (no switch errors), and her
-    copy with the disease allele is made haplotype 1, so y = 1 means the
-    fetus got her disease allele.
+    else in the set. Her copy with the disease allele is made haplotype 1, so
+    y = 1 means the fetus got her disease allele. By default her phase is
+    taken as known. With switch_rate above 0, her observed haplotype 1 has
+    switch errors, but it is still right at the target (one_case's anchor):
+    the lab phased the disease allele with its neighbors. (The R version has
+    no switch errors here.)
 
     The disease position is not on the panel. Its reads are simulated for two
     situations in the same families:
@@ -138,7 +155,8 @@ def simulate_cases_dz(haps, dz, people, n_cases, rng, *, positions, target,
     out = {"mat_gt": np.zeros((n_cases, S), np.int8), "obs_h1": np.zeros((n_cases, S), np.int8),
            "depth": np.zeros((n_cases, S), np.int32), "alt": np.zeros((n_cases, S), np.int32),
            "f": np.zeros(n_cases), "y": np.zeros(n_cases, np.int8),
-           "pat_dz": np.zeros(n_cases, np.int8), "copies": np.zeros(n_cases, np.int8)}
+           "pat_dz": np.zeros(n_cases, np.int8), "copies": np.zeros(n_cases, np.int8),
+           "mom": np.zeros(n_cases, np.int64), "dad": np.zeros(n_cases, np.int64)}
     for name in ("dz_depth", "dz_alt", "mom_depth", "mom_alt", "dad_depth", "dad_alt"):
         out[name] = np.zeros(n_cases, np.int32)
 
@@ -159,7 +177,8 @@ def simulate_cases_dz(haps, dz, people, n_cases, rng, *, positions, target,
         f_rows = [2 * dad, 2 * dad + 1]
         mat_gt, fet_gt, obs_h1, y, pat = one_case(
             haps[m_rows], haps[f_rows], pos_mb, target, rng,
-            switch_rate=0.0, crossover_per_mb=crossover_per_mb, return_pat=True)   # 2. inheritance
+            switch_rate=switch_rate, crossover_per_mb=crossover_per_mb, return_pat=True,
+            anchor=True)                                               # 2. inheritance
         f = rng.uniform(*f_range)                                      # 3. fetal fraction
         d, alt = simulate_reads(f, mat_gt, fet_gt, rng, depth, err, conc)     # 4. reads at panel SNPs
         pat_dz = int(dz[f_rows[pat]])                                  # 5. did the father pass a disease allele?
@@ -173,10 +192,32 @@ def simulate_cases_dz(haps, dz, people, n_cases, rng, *, positions, target,
         out["depth"][i], out["alt"][i] = d, alt
         out["f"][i], out["y"][i] = f, y
         out["pat_dz"][i], out["copies"][i] = pat_dz, copies
+        out["mom"][i], out["dad"][i] = mom, dad
         out["dz_depth"][i], out["dz_alt"][i] = same
         out["mom_depth"][i], out["mom_alt"][i] = hers
         out["dad_depth"][i], out["dad_alt"][i] = his
     return out
+
+
+def simulate_mixture(haps, people, n_cases, rng, *, positions, target,
+                     switch_rates=(0.0, 0.001, 0.003), **kwargs):
+    """Cases at several switch rates, mixed together in random order.
+
+    Each case's switch rate is drawn from switch_rates with equal chance, so
+    a model trained on the result sees clean and faulty phase alike. Other
+    keywords go on to simulate_cases. Returns its dict plus switch_rate, one
+    value per case.
+    """
+    which = rng.integers(len(switch_rates), size=n_cases)             # which rate each case gets
+    parts = []
+    for r, rate in enumerate(switch_rates):
+        n = int((which == r).sum())
+        part = simulate_cases(haps, people, n, rng, positions=positions, target=target,
+                              switch_rate=rate, **kwargs)
+        part["switch_rate"] = np.full(n, float(rate))
+        parts.append(part)
+    order = rng.permutation(n_cases)                                  # shuffle the rates together
+    return {name: np.concatenate([p[name] for p in parts])[order] for name in parts[0]}
 
 
 def allele_at(haps, positions, position=STAND_IN):
