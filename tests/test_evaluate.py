@@ -162,7 +162,17 @@ def test_every_model_is_scored_on_the_same_cases(tmp_path):
     probs, _, father = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002,
                                    reference)
     assert list(probs) == ["Step 4b", "HMM", "Both parents", "Convolutional network", "Recurrent network"]
-    assert len(father) == 2 and father[0].shape == (30,) and np.all((probs["Both parents"] >= 0) & (probs["Both parents"] <= 1))
+    assert np.all((probs["Both parents"] >= 0) & (probs["Both parents"] <= 1))
+    assert set(father) == {"both", "gain"} and len(father["both"]) == 2 and father["both"][0].shape == (30,)
+    # and with the typical gain of families the reference set fits, the fit check is applied
+    from haplodose.joint import typical_gain
+    reference["typical_gain"] = typical_gain(f_hat, father["gain"])
+    _, _, father = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002,
+                               reference)
+    assert set(father) == {"both", "gain", "trust", "checked"}
+    assert np.all((father["trust"] >= 0) & (father["trust"] <= 1))
+    for raw, checked in zip(father["both"], father["checked"]):       # each chance sits between the model's and the frequency
+        assert np.all(np.abs(checked - 0.1) <= np.abs(raw - 0.1) + 1e-12)
 
 
 def test_figures_are_drawn_for_five_models(tmp_path):

@@ -161,3 +161,53 @@ def test_gpu_gives_the_same_answer_and_stays_between_0_and_1():
     for a, b in zip(cpu[:3], gpu[:3]):
         assert np.allclose(a, b, atol=1e-4) and b.min() >= 0 and b.max() <= 1
     assert np.allclose(cpu[3], gpu[3], rtol=1e-4)
+
+
+# ---- the fit check: does the reference set fit this family?
+
+def cases_with_fathers(haps, positions, n, rng, fathers):
+    """Cases in which every father's copy is one of the haplotypes in `fathers`, whole."""
+    people = np.arange(40)
+    sim = simulate_cases(haps, people, n, rng, positions=positions, target=30, f_range=(0.06, 0.10))
+    for i in range(n):                                               # draw the reads again with a chosen father's copy
+        mat_gt = sim["mat_gt"][i]
+        from_mom = np.where(sim["y"][i] == 1, sim["obs_h1"][i], mat_gt - sim["obs_h1"][i])
+        fet_gt = from_mom + fathers[rng.integers(len(fathers))]
+        sim["depth"][i], sim["alt"][i] = simulate_reads(sim["f"][i], mat_gt, fet_gt, rng, 200)
+    return sim
+
+
+def test_reference_gain_is_measured_against_allele_frequencies():
+    """The run with one imaginary average haplotype is the model in which the father jumps to a new
+    reference haplotype at every SNP and copies it exactly: his allele is then a draw by frequency."""
+    from haplodose.joint import _run, reference_gain
+    haps, positions = made_up()
+    sim = simulate_cases(haps, np.arange(40), 20, np.random.default_rng(3), positions=positions, target=30)
+    f_hat = estimate_f(*reads_of(sim)[:3], haps.mean(axis=0))
+    ref = haps[100:]
+    args = (sim, f_hat, ref, positions, 30, 0.001)
+    with_ref = _run(*args, 5.0, 0.01, 0.003, 0.002, 300, 1000, CPU, None)[1]
+    every_snp = _run(*args, 1e12, 0.01, 0.0, 0.002, 300, 1000, CPU, None)[1]
+    gain = reference_gain(*args, 5.0, device=CPU)
+    assert np.allclose(gain, with_ref - every_snp, atol=1e-8)
+    assert np.allclose(reference_gain(*args, 5.0, loglik=with_ref, device=CPU), gain)
+
+
+def test_gain_and_trust_tell_fathers_the_reference_fits_from_fathers_it_does_not():
+    from haplodose.joint import reference_gain, toward_frequency, trust, typical_gain
+    haps, positions = made_up(seed=4)
+    ref = haps[100:200]
+    rng = np.random.default_rng(5)
+    inside = cases_with_fathers(haps, positions, 150, rng, ref)                         # his copy is in the reference set
+    strangers = (rng.random((50, haps.shape[1])) < 0.5).astype(np.int8)           # his copy is unlike all of it
+    outside = cases_with_fathers(haps, positions, 150, rng, strangers)
+    q = ref.mean(axis=0)
+    f_in, f_out = (estimate_f(*reads_of(s)[:3], q) for s in (inside, outside))
+    g_in = reference_gain(inside, f_in, ref, positions, 30, 0.0, 3.0, device=CPU)
+    g_out = reference_gain(outside, f_out, ref, positions, 30, 0.0, 3.0, device=CPU)
+    assert np.median(g_in) > 8 and np.median(g_out) < 0.25 * np.median(g_in)
+    curve = typical_gain(f_in, g_in)
+    assert trust(g_in, f_in, curve).mean() > 0.9 and trust(g_out, f_out, curve).mean() < 0.3
+    assert np.all((trust(g_out, f_out, curve) >= 0) & (trust(g_out, f_out, curve) <= 1))
+    # weight 1 keeps the model's answer, weight 0 gives the allele's frequency, and half is halfway
+    assert np.allclose(toward_frequency(np.array([0.9, 0.9, 0.9]), 0.1, np.array([1.0, 0.0, 0.5])), [0.9, 0.1, 0.5])
