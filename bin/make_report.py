@@ -35,25 +35,30 @@ def main():
          for r in rows_of(f"{args.eval}/overall.csv")]))
     page += ["", f"![Accuracy among calls at every call rate]({args.eval}/calls.png)", "",
              "## Two-copy fetuses found at 98% specificity, on test people", "",
-             "The father's side three ways. The mother's side is the model of both parents.", ""]
+             "The father's side four ways: the allele's frequency, window matching, the model of both parents, and that "
+             "model with the check on how well the reference set fits each family. The mother's side is the model of "
+             "both parents.", ""]
     page.append(table(
         ["Reads at the disease position", "Switch rate", "Same allele: frequency", "window matching", "both parents",
-         "Different alleles: frequency", "window matching", "both parents"],
+         "with the fit check", "Different alleles: frequency", "window matching", "both parents", "with the fit check"],
         [[r["dz_depth"], f"{float(r['switch_rate']):g}"] + [f"{float(r[key]):.3f}" for key in
-          ("same_dosage", "same_matching", "same_both", "different_dosage", "different_matching", "different_both")]
+          ("same_dosage", "same_matching", "same_both", "same_checked",
+           "different_dosage", "different_matching", "different_both", "different_checked")]
          for r in rows_of(f"{args.eval}/two_copy.csv") if r["model"] == "Both parents"]))
     shift = rows_of(f"{args.shift}/two_copy.csv")
     if shift:
         page += ["", "## Population shift", "",
                  "Parents from each region. Two-copy fetuses found (same allele, father's side from the model of both "
-                 "parents) when the models are built on everyone, and on European training people only.", ""]
+                 "parents with the fit check) when the models are built on everyone, and on European training people "
+                 "only. The last column is the European-only set-up without the fit check.", ""]
         by = {(r["region"], r["dz_depth"], r["setup"]): r for r in shift}
         regions = sorted({r["region"] for r in shift})
         depths = sorted({r["dz_depth"] for r in shift}, key=int)
         page.append(table(
-            ["Region", "Reads at the disease position", "Built on everyone", "Built on EUR only"],
-            [[region, depth] + [f"{float(by[(region, depth, setup)]['same_both']):.3f}"
-                                if (region, depth, setup) in by else "" for setup in ("everyone", "EUR only")]
+            ["Region", "Reads at the disease position", "Built on everyone", "Built on EUR only", "EUR only, no fit check"],
+            [[region, depth] + [f"{float(by[(region, depth, setup)][key]):.3f}" if (region, depth, setup) in by else ""
+                                for setup, key in (("everyone", "same_checked"), ("EUR only", "same_checked"),
+                                                   ("EUR only", "same_both"))]
              for region in regions for depth in depths]))
         page += ["", f"![Each region under the two set-ups]({args.shift}/shift.png)"]
     Path(args.out).write_text("\n".join(page) + "\n")

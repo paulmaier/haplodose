@@ -18,6 +18,13 @@ Both are tuned on their own validation people and then scored on the same
 test cases. The test cases are simulated region by region, with both parents
 drawn from the test people of one region, so each region's results show how
 well a set-up serves families from there.
+
+The father's side is scored four ways: the allele's frequency, window
+matching (step 4d), the model of both parents (step 4f), and that model
+with the check on how well the reference set fits each family (joint.py).
+father_side.csv scores the father's chance directly, on every case:
+the average squared difference between the chance given to the father and
+what he did (1 if he passed a disease allele, 0 if not). Lower is better.
 """
 import argparse
 import csv
@@ -29,7 +36,7 @@ import numpy as np
 from haplodose.evaluate import (CLASSICAL, _sure_first, accuracy_at_call_rate, apply_temperature,
                                 fit_temperature, interval, load_network, model_probs,
                                 mother_weights, summarize)
-from haplodose.joint import estimate_jump_rate
+from haplodose.joint import estimate_jump_rate, typical_gain
 from haplodose.likelihood import (estimate_f, estimate_switch_rate, father_match, sens_at_spec,
                                   two_copy_prob)
 from haplodose.simulate import (STAND_IN, allele_at, simulate_cases, simulate_cases_dz,
@@ -80,7 +87,8 @@ def build_setup(name, train, val, folders, haps, dz, positions, target, device):
     some = {key: val_sim[key][:2000] for key in ("alt", "depth", "mat_gt", "obs_h1")}
     reference = {"ref_haps": haps[rows], "ref_dz": dz[rows], "prior": float(dz[rows].mean()),
                  "jump_per_mb": estimate_jump_rate(some, f_val[:2000], haps[rows], positions, target, hmm_rate)}
-    probs, _, _ = model_probs(val_sim, q, positions, target, networks, device, hmm_rate, reference)
+    probs, _, father = model_probs(val_sim, q, positions, target, networks, device, hmm_rate, reference)
+    reference["typical_gain"] = typical_gain(f_val, father["gain"])      # for the fit check: families this reference set fits
     return {"name": name, "q": q, "networks": networks, "hmm_rate": hmm_rate, "reference": reference,
             "temperature": {model: fit_temperature(p, val_sim["y"]) for model, p in probs.items()},
             "people": len(train)}
@@ -99,8 +107,8 @@ def plot_shift(mother, two_copy, path):
     panels = (("Mother's side: accuracy at the same number of calls\n(model of both parents, switch rate 0.003)",
                {(r["region"], r["setup"]): (r["accuracy_matched"], r["accuracy_matched_low"], r["accuracy_matched_high"])
                 for r in mother if r["model"] == "Both parents" and r["switch_rate"] == 0.003}),
-              ("Two-copy fetuses found at 98% specificity\n(same allele, 60 reads, father's side from the model of both parents)",
-               {(r["region"], r["setup"]): (r["same_both"], r["same_both_low"], r["same_both_high"])
+              ("Two-copy fetuses found at 98% specificity\n(same allele, 60 reads, model of both parents with the fit check)",
+               {(r["region"], r["setup"]): (r["same_checked"], r["same_checked_low"], r["same_checked_high"])
                 for r in two_copy if r["dz_depth"] == 60}))
     nudge = {"everyone": -0.14, "EUR only": 0.14}            # the two dots sit just above and below the region's line
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.4), dpi=150, sharey=True)
@@ -155,7 +163,7 @@ def main():
     parser.add_argument("--cases", type=int, default=2000, help="test cases per region and switch rate")
     parser.add_argument("--dz-cases", type=int, default=8000, help="disease-allele test cases per region")
     parser.add_argument("--boot", type=int, default=300, help="bootstrap resamples of mothers")
-    parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument("--seed", type=int, default=13, help="test cases; 11 was used before the fit check")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -187,7 +195,7 @@ def main():
               f"father's jump rate {setup['reference']['jump_per_mb']:g} per Mb", flush=True)
     models = CLASSICAL + tuple(name for name, _, _ in setups[0]["networks"])
 
-    mother, two_copy = [], []
+    mother, two_copy, father_side = [], [], []
     for name in REGIONS:
         people = sets["test"][region[sets["test"]] == name]
         parts = []
@@ -229,31 +237,48 @@ def main():
                                    "loss_scaled": log_loss(apply_temperature(p, temp[model]), y)})
             if sim_dz is None:
                 continue
-            p_dz, f_hat, both = model_probs(sim_dz, setup["q"], positions, target, [], device, setup["hmm_rate"], ref)
+            p_dz, f_hat, father = model_probs(sim_dz, setup["q"], positions, target, [], device, setup["hmm_rate"], ref)
             window = father_match(sim_dz, f_hat, ref["ref_haps"], ref["ref_dz"], near, ref["prior"])
             affected = sim_dz["copies"] == 2
+            ways = (("frequency", (ref["prior"], ref["prior"])), ("window", window),
+                    ("both", father["both"]), ("checked", father["checked"]))
+
+            # the father's chance itself, on every case: squared difference from what he did
+            passed = sim_dz["pat_dz"]
+            error = {how: (np.where(sim_dz["y"] == 1, a, b) - passed) ** 2 for how, (a, b) in ways}   # his chance under the true answer for the mother
+            row = {"region": name, "setup": setup["name"], "test_people": len(people),
+                   **{f"error_{how}": float(e.mean()) for how, e in error.items()},
+                   "mean_trust": float(father["trust"].mean())}
+            for how in ("both", "checked"):                  # is it better or worse than the frequency alone? (below 0 = better)
+                diff = error[how] - error["frequency"]
+                row[f"{how}_minus_frequency"] = float(diff.mean())
+                row[f"{how}_minus_frequency_low"], row[f"{how}_minus_frequency_high"] = interval(
+                    [diff[i].mean() for i in resamples])
+            father_side.append(row)
             ph_4b = apply_temperature(p_dz["Step 4b"], temp["Step 4b"])
             ph_both = apply_temperature(p_dz["Both parents"], temp["Both parents"])
             for (dz_depth, dz_conc), cases in drawn.items():
                 row = {"region": name, "setup": setup["name"], "dz_depth": dz_depth, "test_people": len(people),
                        "two_copy_cases": int(affected.sum())}
                 for allele, same in (("same", True), ("different", False)):
-                    for how, ph, (a, b) in (("frequency", ph_4b, (ref["prior"], ref["prior"])),
-                                            ("window", ph_4b, window), ("both", ph_both, both)):
+                    for how, (a, b) in ways:
+                        ph = ph_4b if how in ("frequency", "window") else ph_both
                         prob = two_copy_prob(cases, f_hat, ph, a, b, same_allele=same, dz_conc=dz_conc)
                         row[f"{allele}_{how}"] = sens_at_spec(prob, affected)
-                        if how == "both":                    # an interval for the headline number
+                        if how in ("both", "checked"):       # intervals for the model of both parents, without and with the check
                             low, high = interval([sens_at_spec(prob[i], affected[i]) for i in resamples])
-                            row[f"{allele}_both_low"], row[f"{allele}_both_high"] = low, high
+                            row[f"{allele}_{how}_low"], row[f"{allele}_{how}_high"] = low, high
                 two_copy.append(row)
 
     write_csv(out / "mother_side.csv", mother)
     if two_copy:
         write_csv(out / "two_copy.csv", two_copy)
+        write_csv(out / "father_side.csv", father_side)
     plot_shift(mother, two_copy, out / "shift.png")
     (out / "summary.json").write_text(json.dumps(
         {"seed": args.seed, "setups": [{"name": s["name"], "training_people": s["people"], "hmm_switch_rate": s["hmm_rate"],
-                                         "jump_per_mb": s["reference"]["jump_per_mb"], "temperature": s["temperature"]}
+                                         "jump_per_mb": s["reference"]["jump_per_mb"], "temperature": s["temperature"],
+                                         "typical_gain_curve": [float(c) for c in s["reference"]["typical_gain"]]}
                                         for s in setups]}, indent=2))
 
     print("\nmother's side, switch rate 0.003: accuracy at step 4b's call rate (everyone / EUR only)")
@@ -266,15 +291,22 @@ def main():
             cells.append(f"{pair[0]:.3f} / {pair[1]:.3f}".rjust(24))
         print(f"{name:<8}" + "".join(cells))
     print("\ntwo-copy fetuses found at 98% specificity, same allele (everyone / EUR only); "
-          "father's side: frequency, window matching, both parents")
+          "father's side: frequency, window matching, both parents, both parents with the fit check")
     for r in two_copy:
         if r["setup"] == "everyone":
             other = next(o for o in two_copy if (o["region"], o["dz_depth"], o["setup"]) == (r["region"], r["dz_depth"], "EUR only"))
             print(f"  {r['region']}  reads {r['dz_depth']:>4}  " + "   ".join(
-                f"{r['same_' + how]:.3f} / {other['same_' + how]:.3f}" for how in ("frequency", "window", "both"))
-                + f"   both parents, 95% interval: {r['same_both_low']:.2f} to {r['same_both_high']:.2f} / "
-                  f"{other['same_both_low']:.2f} to {other['same_both_high']:.2f}")
-    print(f"\nsaved mother_side.csv, two_copy.csv, shift.png, and summary.json in {out}/")
+                f"{r['same_' + how]:.3f} / {other['same_' + how]:.3f}" for how in ("frequency", "window", "both", "checked"))
+                + f"   with the check, 95% interval: {r['same_checked_low']:.2f} to {r['same_checked_high']:.2f} / "
+                  f"{other['same_checked_low']:.2f} to {other['same_checked_high']:.2f}")
+    print("\nthe father's chance, squared error on every case (lower is better): frequency, window, both parents, with the check;")
+    print("then the weight the check gave the reference set, and both parents minus frequency, without and with the check (95% interval)")
+    for r in father_side:
+        print(f"  {r['region']}  {r['setup']:<9} " + " ".join(f"{r['error_' + how]:.4f}" for how in ("frequency", "window", "both", "checked"))
+              + f"   weight {r['mean_trust']:.2f}"
+              + f"   {r['both_minus_frequency']:+.4f} ({r['both_minus_frequency_low']:+.4f} to {r['both_minus_frequency_high']:+.4f})"
+              + f"   {r['checked_minus_frequency']:+.4f} ({r['checked_minus_frequency_low']:+.4f} to {r['checked_minus_frequency_high']:+.4f})")
+    print(f"\nsaved mother_side.csv, two_copy.csv, father_side.csv, shift.png, and summary.json in {out}/")
 
 
 if __name__ == "__main__":

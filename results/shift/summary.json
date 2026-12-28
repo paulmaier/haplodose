@@ -1,5 +1,5 @@
 {
-  "seed": 11,
+  "seed": 13,
   "setups": [
     {
       "name": "everyone",
@@ -12,7 +12,12 @@
         "Both parents": 0.9330959764468945,
         "Convolutional network": 0.9622861678006519,
         "Recurrent network": 0.9475786781926286
-      }
+      },
+      "typical_gain_curve": [
+        -288.1082466522282,
+        557.0203345885734,
+        -7.732775532703772
+      ]
     },
     {
       "name": "EUR only",
@@ -25,7 +30,12 @@
         "Both parents": 0.8909625037689975,
         "Convolutional network": 0.9772219342320652,
         "Recurrent network": 0.9772219342320652
-      }
+      },
+      "typical_gain_curve": [
+        -413.7098078426822,
+        538.1921550549531,
+        -6.823200864013383
+      ]
     }
   ]
 }

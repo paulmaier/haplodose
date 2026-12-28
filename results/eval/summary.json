@@ -15,7 +15,12 @@
     "Convolutional network": 0.9622861678006519,
     "Recurrent network": 0.9475786781926286
   },
-  "seed": 10,
+  "typical_gain_curve": [
+    -288.1082466522282,
+    557.0203345885734,
+    -7.732775532703772
+  ],
+  "seed": 12,
   "test_cases": 14000,
   "test_mothers": 813
 }

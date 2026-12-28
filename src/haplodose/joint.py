@@ -30,6 +30,15 @@ disease allele in each of those two cases.
 
 With K reference haplotypes there are 2 * K pairs of states at each SNP.
 The arithmetic runs in PyTorch, on the Mac's GPU when there is one.
+
+The father's side is only as good as the reference set. The model always
+finds a best-fitting reference haplotype, and gives it full weight however
+poor the fit. The last four functions check the fit, family by family:
+reference_gain measures how much the reference haplotypes help explain a
+family's reads, typical_gain says what that number is for families the
+reference set fits, trust turns the comparison into a weight from 0 to 1,
+and toward_frequency moves the father's chance back toward the disease
+allele's frequency by that weight.
 """
 import numpy as np
 import torch
@@ -44,6 +53,10 @@ JUMP_GRID = (0.3, 1.0, 3.0, 10.0, 30.0, 100.0)          # jumps per Mb tried by 
 # far more reference haplotypes share the weight).
 MU = 0.003                                               # chance, per SNP, that his copy differs from the haplotype it resembles
 K_FALLBACK = 0.3                                         # fallback strength; see joint_prob
+# Chosen on validation people as well. With a reference set of European training people only, 0.5 took the
+# squared error of the father's chance for African families from 0.104 to 0.071 (the allele's frequency
+# alone: 0.047), and cost families the reference set fits about one point of two-copy fetuses found.
+FULL_TRUST = 0.5                                         # see trust
 
 
 def _pick_device(device=None):
@@ -224,3 +237,61 @@ def estimate_jump_rate(sim, f_hat, ref_haps, positions, target, switch_rate, gri
     total = [_run(sim, f_hat, ref_haps, positions, target, switch_rate, rate, crossover_per_mb, mu,
                   err, conc, chunk, device, None)[1].sum() for rate in grid]
     return float(grid[int(np.argmax(total))])
+
+
+def reference_gain(sim, f_hat, ref_haps, positions, target, switch_rate, jump_per_mb, loglik=None,
+                   crossover_per_mb=0.01, mu=MU, err=0.002, conc=300, chunk=1000, device=None):
+    """How much the reference haplotypes help explain each case's reads.
+
+    The log chance of a case's reads under the model, minus their log chance
+    when the father's allele at every SNP is a separate draw by its frequency
+    in the reference set (what steps 4b and 4e assume). A father whose copy
+    looks like reference haplotypes gives a large gain. One whose copy looks
+    like none of them gives a gain near 0, or below it.
+
+    The second run uses the same code with a reference set of one imaginary
+    haplotype, which carries ALT at each SNP with the chance q (the ALT
+    frequency there). Its value (q - mu) / (1 - 2 * mu) is set so that, after
+    the mu step in _forward_backward, the father's chance of ALT is exactly q.
+
+    loglik: from joint_prob with the same settings, to save running the model
+    again. Returns one value per case.
+    """
+    if loglik is None:
+        loglik = _run(sim, f_hat, ref_haps, positions, target, switch_rate, jump_per_mb, crossover_per_mb, mu,
+                      err, conc, chunk, device, None)[1]
+    q = np.asarray(ref_haps, float).mean(axis=0)
+    average = ((q - mu) / (1 - 2 * mu))[None, :]                      # (1, S): the imaginary haplotype
+    by_frequency = _run(sim, f_hat, average, positions, target, switch_rate, jump_per_mb, crossover_per_mb, mu,
+                        err, conc, chunk, device, None)[1]
+    return loglik - by_frequency
+
+
+def typical_gain(f_hat, gain):
+    """The gain to expect at each fetal fraction, from cases that the
+    reference set fits (validation people from its own populations).
+
+    The gain grows with the fetal fraction, because more of the reads then
+    come from the father's copy. Fits a smooth curve (a quadratic) of gain
+    against f_hat, and returns its three numbers for trust().
+    """
+    return np.polyfit(np.asarray(f_hat, float), np.asarray(gain, float), 2)
+
+
+def trust(gain, f_hat, curve, full=FULL_TRUST):
+    """How much weight the reference set's answer gets for each case, 0 to 1.
+
+    gain: from reference_gain. curve: from typical_gain. A case whose gain is
+    at least `full` times the typical gain at its fetal fraction gets 1. Below
+    that the weight falls in proportion, down to 0 for a case whose reads the
+    reference haplotypes explain no better than allele frequencies do.
+    """
+    expected = np.maximum(np.polyval(curve, np.asarray(f_hat, float)), 1.0)    # at least 1, so the ratio stays sensible
+    return np.clip(np.asarray(gain, float) / (full * expected), 0.0, 1.0)
+
+
+def toward_frequency(pf, prior, weight):
+    """The father's chance of having passed a disease allele, after the fit
+    check: `pf` from joint_prob at weight 1, the allele's frequency `prior`
+    at weight 0, and in between in proportion."""
+    return prior + np.asarray(weight) * (np.asarray(pf) - prior)

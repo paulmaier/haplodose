@@ -1,4 +1,4 @@
-"""Compare the three models on test people (step 8).
+"""Compare the models on test people (step 8).
 
 Run it from the repo root, after train.py:
 
@@ -8,15 +8,17 @@ Every model answers the same question, whether the fetus got the mother's
 observed haplotype 1 at the target: step 4b (no flips allowed), the step 4e
 HMM, the step 4f model of both parents, and each trained network. The model
 of both parents also answers the father's side, which goes into the
-two-copy table.
+two-copy table, without and with the check on how well the reference set
+fits each family (joint.py).
 
 Everything that needed tuning was tuned on validation people: the networks'
-weights, the HMM's switch rate, the father's jump rate, and one temperature
-per model. The test
+weights, the HMM's switch rate, the father's jump rate, the typical gain that
+the fit check compares each family with, and one temperature per model. The test
 cases come from test people and are simulated from --seed. Each time a model
 was added after test results had been seen, the comparison moved to new test
 cases: seed 8 for the first three models, seed 9 when the recurrent network
-joined, and seed 10 (now the default) with the model of both parents.
+joined, seed 10 with the model of both parents, and seed 12 (now the default)
+with the fit check. (Seed 11 went to shift.py.)
 """
 import argparse
 import csv
@@ -27,7 +29,8 @@ import numpy as np
 import torch
 
 from haplodose.features import F_SCALE, make_features
-from haplodose.joint import estimate_jump_rate, joint_prob
+from haplodose.joint import (estimate_jump_rate, joint_prob, reference_gain, toward_frequency, trust,
+                             typical_gain)
 from haplodose.likelihood import (estimate_f, estimate_switch_rate, father_match, haplotype_prob,
                                   haplotype_prob_hmm, sens_at_spec, two_copy_prob)
 from haplodose.model import NETWORK_NAMES, build_network
@@ -178,11 +181,21 @@ def model_probs(sim, q, positions, target, networks, device, switch_rate, refere
     switch_rate is the HMM's, estimated beforehand on validation cases.
     reference: what the model of both parents needs, as a dict: ref_haps
     (K, S), ref_dz (K,), prior, and jump_per_mb. Left out, that model is
-    skipped.
+    skipped. With typical_gain in it as well (from joint.typical_gain, on
+    validation cases), the fit check is applied.
 
     Returns {model name: (n_cases,) probabilities}, the formulas first;
-    f_hat; and the father's side from the model of both parents, (pf1, pf2),
-    or None without a reference.
+    f_hat; and the father's side from the model of both parents, or None
+    without a reference. The father's side is a dict:
+      both     (pf1, pf2), his chance of having passed a disease allele if
+               the fetus got the mother's haplotype 1, and if it got her
+               haplotype 2
+      gain     how much the reference haplotypes help explain each case's
+               reads (joint.reference_gain)
+      trust    with typical_gain: the weight, 0 to 1, that the reference
+               set's answer gets for each case
+      checked  with typical_gain: (pf1, pf2) moved toward the allele's
+               frequency by that weight
     """
     reads = (sim["alt"], sim["depth"], sim["mat_gt"], sim["obs_h1"])
     f_hat = estimate_f(sim["alt"], sim["depth"], sim["mat_gt"], q)      # step 4a, shared by every model
@@ -190,9 +203,15 @@ def model_probs(sim, q, positions, target, networks, device, switch_rate, refere
              "HMM": haplotype_prob_hmm(*reads, q, f_hat, positions, target, switch_rate)[0]}
     father = None
     if reference is not None:
-        both, pf1, pf2, _ = joint_prob(sim, f_hat, reference["ref_haps"], reference["ref_dz"], positions, target,
-                                       reference["prior"], switch_rate, reference["jump_per_mb"])
-        probs["Both parents"], father = both, (pf1, pf2)
+        both, pf1, pf2, loglik = joint_prob(sim, f_hat, reference["ref_haps"], reference["ref_dz"], positions, target,
+                                            reference["prior"], switch_rate, reference["jump_per_mb"])
+        probs["Both parents"] = both
+        father = {"both": (pf1, pf2),
+                  "gain": reference_gain(sim, f_hat, reference["ref_haps"], positions, target, switch_rate,
+                                         reference["jump_per_mb"], loglik)}
+        if "typical_gain" in reference:                                 # the fit check
+            father["trust"] = trust(father["gain"], f_hat, reference["typical_gain"])
+            father["checked"] = tuple(toward_frequency(pf, reference["prior"], father["trust"]) for pf in (pf1, pf2))
     for name, model, config in networks:
         x = make_features(sim, q, positions, target, tuple(config["depth_scale"]))   # each network's own scaling
         data = {"x": torch.from_numpy(x), "fhat": torch.from_numpy((F_SCALE * f_hat).astype(np.float32)),
@@ -318,7 +337,7 @@ def write_csv(path, rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare step 4b, the HMM, and the trained networks on test people.")
+    parser = argparse.ArgumentParser(description="Compare step 4b, the HMM, the model of both parents, and the trained networks on test people.")
     parser.add_argument("--prefix", default="data/hbb", help="files written by data.py")
     parser.add_argument("--networks", nargs="+", default=["results/cnn", "results/gru"],
                         help="folders written by train.py, one per trained network")
@@ -326,7 +345,7 @@ def main():
     parser.add_argument("--cases", type=int, default=1000, help="test cases per fetal fraction and switch rate")
     parser.add_argument("--dz-cases", type=int, default=20_000, help="cases per setting for the two-copy test")
     parser.add_argument("--boot", type=int, default=1000, help="bootstrap resamples of mothers")
-    parser.add_argument("--seed", type=int, default=10, help="test cases; 8 and 9 were used for earlier runs")
+    parser.add_argument("--seed", type=int, default=12, help="test cases; 8 to 11 were used for earlier runs")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -357,7 +376,8 @@ def main():
     some = {name: val[name][:2000] for name in ("alt", "depth", "mat_gt", "obs_h1")}    # enough to place the jump rate
     jump_rate = estimate_jump_rate(some, f_val[:2000], haps[train_rows], positions, target, hmm_rate)
     reference = {"ref_haps": haps[train_rows], "ref_dz": dz[train_rows], "prior": prior, "jump_per_mb": jump_rate}
-    val_probs, _, _ = model_probs(val, q, positions, target, networks, device, hmm_rate, reference)
+    val_probs, _, val_father = model_probs(val, q, positions, target, networks, device, hmm_rate, reference)
+    reference["typical_gain"] = typical_gain(f_val, val_father["gain"])   # for the fit check: what a family the reference set fits looks like
     temperature = {name: fit_temperature(val_probs[name], val["y"]) for name in models}
     print(f"tuned on validation cases: HMM switch rate {hmm_rate}; father's jump rate {jump_rate:g} per Mb; "
           "temperatures " + ", ".join(f"{name} {temperature[name]:.2f}" for name in models))
@@ -412,12 +432,13 @@ def main():
         for rate in SWITCH_RATES:
             sim = simulate_cases_dz(haps, dz, sets["test"], args.dz_cases, rng, positions=positions, target=target,
                                     dz_depth=dz_depth, dz_conc=dz_conc, switch_rate=rate)
-            p_dz, f_hat, both = model_probs(sim, q, positions, target, networks, device, hmm_rate, reference)
+            p_dz, f_hat, father = model_probs(sim, q, positions, target, networks, device, hmm_rate, reference)
             affected = sim["copies"] == 2
             window = father_match(sim, f_hat, haps[train_rows], dz[train_rows], near, prior)
             fathers = (("dosage", (prior, prior)),           # the allele's frequency for every father
                        ("matching", window),                 # step 4d, part 3: one reference haplotype in a 100 kb window
-                       ("both", both))                       # step 4f: his copy followed along the whole region
+                       ("both", father["both"]),             # step 4f: his copy followed along the whole region
+                       ("checked", father["checked"]))       # step 4f with the check on how well the reference set fits
             for name in models:
                 ph1 = apply_temperature(p_dz[name], temperature[name])
                 found = {f"{allele}_{how}": sens_at_spec(two_copy_prob(sim, f_hat, ph1, a, b, same_allele=same,
@@ -427,7 +448,7 @@ def main():
                 two_copy.append({"dz_depth": dz_depth, "bias_sd": round(float(np.sqrt(0.25 / (dz_conc + 1))), 3),
                                  "switch_rate": rate, "model": name, "two_copy_cases": int(affected.sum()),
                                  "haplotype_accuracy": float(np.mean((p_dz[name] > 0.5) == (sim["y"] == 1))),
-                                 **found})
+                                 **found, "mean_trust": float(father["trust"].mean())})
 
     # 4. Save and print
     write_csv(out / "overall.csv", overall)
@@ -437,7 +458,8 @@ def main():
     plot_calls(probs, y, rate_of, out / "calls.png")
     (out / "summary.json").write_text(json.dumps(
         {"models": list(models), "hmm_switch_rate": hmm_rate, "jump_per_mb": jump_rate,
-         "temperature": temperature, "seed": args.seed,
+         "temperature": temperature, "typical_gain_curve": [float(c) for c in reference["typical_gain"]],
+         "seed": args.seed,
          "test_cases": int(len(y)), "test_mothers": int(len(np.unique(test["mom"])))}, indent=2))
 
     print("\n(T) = after temperature scaling. calls = share with probability above 0.99 or below 0.01; wrong = how many of those are wrong")
@@ -453,12 +475,13 @@ def main():
             print(f"  {r['model']:<21} switch {r['switch_rate']:<6g} {r['loss_scaled_minus_hmm']:+.4f} "
                   f"({r['loss_gap_low']:+.4f} to {r['loss_gap_high']:+.4f})")
     print("\ntwo-copy fetuses found at 98% specificity, with each model's temperature-scaled haplotype probability")
-    print("father's side three ways: the allele's frequency, window matching (4d), the model of both parents (4f)")
-    print("(same allele: frequency, window, both parents; different alleles: the same three):")
+    print("father's side four ways: the allele's frequency, window matching (4d), the model of both parents (4f),")
+    print("and that model with the check on how well the reference set fits each family")
+    print("(same allele: frequency, window, both parents, with the check; different alleles: the same four):")
     for r in two_copy:
         print(f"  reads {r['dz_depth']:>4}  switch {r['switch_rate']:<6g} {r['model']:<21} "
-              f"{r['same_dosage']:.3f} {r['same_matching']:.3f} {r['same_both']:.3f}   "
-              f"{r['different_dosage']:.3f} {r['different_matching']:.3f} {r['different_both']:.3f}"
+              f"{r['same_dosage']:.3f} {r['same_matching']:.3f} {r['same_both']:.3f} {r['same_checked']:.3f}   "
+              f"{r['different_dosage']:.3f} {r['different_matching']:.3f} {r['different_both']:.3f} {r['different_checked']:.3f}"
               f"   (haplotype accuracy {r['haplotype_accuracy']:.3f}; {r['two_copy_cases']} two-copy cases)")
     print(f"\nsaved overall.csv, by_fetal_fraction.csv, two_copy.csv, reliability.png, calls.png, and summary.json in {out}/")
 
