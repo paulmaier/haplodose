@@ -233,10 +233,13 @@ def main():
     parser.add_argument("--readout", default="mean", choices=("mean", "target"))
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--device", default="auto", help="auto, cpu, or mps")
+    parser.add_argument("--regions", nargs="+", default=None, metavar="REGION",
+                        help="train and validate on people from these regions only, for example EUR "
+                             "(the population-shift test of step 9). Left out: everyone")
     parser.add_argument("--check", choices=("overfit", "shuffle"), help="run one of the checks instead")
     args = parser.parse_args()
 
-    from haplodose.data import load_haplotypes
+    from haplodose.data import load_haplotypes, regions_of
     from haplodose.simulate import load_panel
 
     torch.manual_seed(args.seed)
@@ -245,8 +248,12 @@ def main():
     device = pick_device(args.device)
     dilations = tuple(int(d) for d in args.dilations.split(","))
 
-    _, _, all_haps = load_haplotypes(args.prefix)
+    _, sample_ids, all_haps = load_haplotypes(args.prefix)
     columns, positions, target, sets = load_panel(args.prefix)
+    if args.regions:                                         # keep only the training and validation people from these regions
+        chosen = np.isin(regions_of(args.prefix, sample_ids), args.regions)
+        sets = {name: people[chosen[people]] for name, people in sets.items()}
+        print(f"regions {args.regions}: {len(sets['train'])} training people, {len(sets['val'])} validation people")
     haps = all_haps[:, columns]                              # panel SNPs only
     tr = sets["train"]
     q = haps[np.r_[2 * tr, 2 * tr + 1]].mean(axis=0)         # ALT frequency from training people only
@@ -260,7 +267,8 @@ def main():
     val = prepare(val_sim, q, positions, target, scale)
     lr = args.lr if args.lr is not None else {"cnn": 3e-4, "gru": 1e-3}[args.network]
     config = {"network": args.network, "n_channels": int(val["x"].shape[1]), "target": int(target),
-              "depth_scale": list(scale), "seed": args.seed, "cases_per_epoch": args.cases, "lr": lr}
+              "depth_scale": list(scale), "seed": args.seed, "cases_per_epoch": args.cases, "lr": lr,
+              "regions": args.regions}                       # None: trained on people from every region
     if args.network == "cnn":
         config.update(width=args.width, dilations=list(dilations), readout=args.readout)
         shape = f"each output sees {receptive_field(9, dilations)} SNPs; readout {args.readout}"

@@ -1,0 +1,31 @@
+{
+  "seed": 11,
+  "setups": [
+    {
+      "name": "everyone",
+      "training_people": 2436,
+      "hmm_switch_rate": 0.002,
+      "jump_per_mb": 3.0,
+      "temperature": {
+        "Step 4b": 1.8660774345240723,
+        "HMM": 0.9923895206005805,
+        "Both parents": 0.9330959764468945,
+        "Convolutional network": 0.9622861678006519,
+        "Recurrent network": 0.9475786781926286
+      }
+    },
+    {
+      "name": "EUR only",
+      "training_people": 448,
+      "hmm_switch_rate": 0.003,
+      "jump_per_mb": 3.0,
+      "temperature": {
+        "Step 4b": 2.0154613641889223,
+        "HMM": 0.9923895206005805,
+        "Both parents": 0.8909625037689975,
+        "Convolutional network": 0.9772219342320652,
+        "Recurrent network": 0.9772219342320652
+      }
+    }
+  ]
+}

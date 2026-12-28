@@ -1,0 +1,30 @@
+{
+  "network": "gru",
+  "n_channels": 6,
+  "target": 136,
+  "depth_scale": [
+    4.102701841062632,
+    0.1286373901706675
+  ],
+  "seed": 1,
+  "cases_per_epoch": 20000,
+  "lr": 0.001,
+  "regions": [
+    "EUR"
+  ],
+  "hidden": 48,
+  "validation": {
+    "network": {
+      "loss": 0.20528861338027846,
+      "accuracy": 0.9092
+    },
+    "step 4b": {
+      "loss": 0.2641085533546389,
+      "accuracy": 0.911
+    },
+    "HMM (switch rate 0.003)": {
+      "loss": 0.21147891873362032,
+      "accuracy": 0.9094
+    }
+  }
+}

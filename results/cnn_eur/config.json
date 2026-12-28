@@ -1,0 +1,36 @@
+{
+  "network": "cnn",
+  "n_channels": 6,
+  "target": 136,
+  "depth_scale": [
+    4.102701841062632,
+    0.1286373901706675
+  ],
+  "seed": 1,
+  "cases_per_epoch": 20000,
+  "lr": 0.0003,
+  "regions": [
+    "EUR"
+  ],
+  "width": 32,
+  "dilations": [
+    1,
+    2,
+    4
+  ],
+  "readout": "mean",
+  "validation": {
+    "network": {
+      "loss": 0.21682940344871385,
+      "accuracy": 0.9046
+    },
+    "step 4b": {
+      "loss": 0.2641085533546389,
+      "accuracy": 0.911
+    },
+    "HMM (switch rate 0.003)": {
+      "loss": 0.21147891873362032,
+      "accuracy": 0.9094
+    }
+  }
+}
