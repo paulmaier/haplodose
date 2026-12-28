@@ -2,17 +2,20 @@
   "models": [
     "Step 4b",
     "HMM",
+    "Both parents",
     "Convolutional network",
     "Recurrent network"
   ],
   "hmm_switch_rate": 0.002,
+  "jump_per_mb": 3.0,
   "temperature": {
     "Step 4b": 1.8660774345240723,
     "HMM": 0.9923895206005805,
+    "Both parents": 0.9330959764468945,
     "Convolutional network": 0.9622861678006519,
     "Recurrent network": 0.9475786781926286
   },
-  "seed": 9,
+  "seed": 10,
   "test_cases": 14000,
   "test_mothers": 813
 }

@@ -153,18 +153,24 @@ def test_every_model_is_scored_on_the_same_cases(tmp_path):
         (folder / "config.json").write_text(json.dumps(config))
         networks.append(load_network(folder, torch.device("cpu")))
     assert [name for name, _, _ in networks] == ["Convolutional network", "Recurrent network"]
-    probs, f_hat = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002)
+    probs, f_hat, father = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002)
     assert list(probs) == ["Step 4b", "HMM", "Convolutional network", "Recurrent network"]
     assert all(p.shape == (30,) and np.all((p >= 0) & (p <= 1)) for p in probs.values())
-    assert f_hat.shape == (30,)
+    assert f_hat.shape == (30,) and father is None
+    # with a reference set, the model of both parents joins in and brings the father's side
+    reference = {"ref_haps": haps[200:], "ref_dz": np.zeros(40), "prior": 0.1, "jump_per_mb": 3.0}
+    probs, _, father = model_probs(sim, haps.mean(axis=0), positions, target, networks, torch.device("cpu"), 0.002,
+                                   reference)
+    assert list(probs) == ["Step 4b", "HMM", "Both parents", "Convolutional network", "Recurrent network"]
+    assert len(father) == 2 and father[0].shape == (30,) and np.all((probs["Both parents"] >= 0) & (probs["Both parents"] <= 1))
 
 
-def test_figures_are_drawn_for_four_models(tmp_path):
+def test_figures_are_drawn_for_five_models(tmp_path):
     from haplodose.evaluate import plot_calls, plot_reliability
     rng = np.random.default_rng(2)
     y = rng.integers(0, 2, 2000)
     rate = np.repeat([0.0, 0.003], 1000)
-    names = ("Step 4b", "HMM", "Convolutional network", "Recurrent network")
+    names = ("Step 4b", "HMM", "Both parents", "Convolutional network", "Recurrent network")
     probs = {name: np.clip(0.5 + (y - 0.5) * rng.uniform(0.2, 1.0, 2000) + rng.normal(0, 0.2, 2000), 0, 1) for name in names}
     plot_reliability(probs, y, rate, tmp_path / "reliability.png")
     plot_calls(probs, y, rate, tmp_path / "calls.png")
