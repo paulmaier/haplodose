@@ -1,0 +1,27 @@
+name: ci
+
+# On every push and pull request: build the container, run the unit tests in it, then run the whole
+# pipeline on made-up data. No genotype data is downloaded or stored.
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: nf-core/setup-nextflow@v3        # also installs the Java that Nextflow needs
+        with:
+          version: "26.10"
+
+      - name: Build the container
+        run: docker build -t haplodose:dev .
+
+      - name: Unit tests, inside the container
+        run: docker run --rm -w /opt/haplodose haplodose:dev pytest -q tests
+
+      - name: The whole pipeline on made-up data, inside the container
+        run: nextflow run . -profile test,docker
+
+      - name: Show the report
+        run: cat results_test/report.md

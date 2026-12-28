@@ -1,0 +1,13 @@
+# Nothing the image does not need: no data, no results, no Nextflow leftovers.
+.git
+data/
+results/
+results_pipeline/
+results_test/
+work/
+.nextflow*
+scratch/
+**/__pycache__
+.pytest_cache
+*.R
+.vscode
