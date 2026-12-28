@@ -233,3 +233,9 @@ src/haplodose/*.R
 
 # Mac .DS_Store files
 .DS_Store
+
+# Nextflow
+work/
+.nextflow*
+results_pipeline/
+results_test/
